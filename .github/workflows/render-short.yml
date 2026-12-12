@@ -1,0 +1,400 @@
+name: Render Short (Cloud Blender)
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Project folder name inside shorts/"
+        required: true
+        default: "sample_click_pen"
+        type: string
+      samples:
+        description: "EEVEE render samples"
+        required: true
+        default: "12"
+        type: choice
+        options:
+          - "8"
+          - "12"
+          - "16"
+          - "24"
+          - "48"
+          - "100"
+      fps_boost:
+        description: "60fps motion interpolation on the final MP4"
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: read
+env:
+  PROJECT: ${{ inputs.project || 'sample_click_pen' }}
+  SAMPLES: ${{ inputs.samples || '12' }}
+  FPS_BOOST: ${{ inputs.fps_boost || 'true' }}
+  BLENDER_VERSION: "5.0.1"
+  BLENDER_DIR: /opt/blender
+  BLENDER_TARBALL: blender-5.0.1-linux-x64.tar.xz
+  BLENDER_URL: https://download.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz
+  NTFY_TOPIC: ${{ vars.NTFY_TOPIC || 'hybrid3d-jackbhai-r7k2' }}
+jobs:
+  prep:
+    name: Prep (audio, previews, chunks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      chunks: ${{ steps.chunks.outputs.chunks }}
+      main_frames: ${{ steps.chunks.outputs.main_frames }}
+      name: ${{ steps.paths.outputs.name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Fetch pipeline source from upstream
+        run: |
+          git clone --depth 1 https://github.com/jackbhai/hybrid-3d-shorts-cloud.git /tmp/up
+          cd /tmp/up && rm -rf .git .github
+          cp -a /tmp/up/. "$GITHUB_WORKSPACE/"
+          ls
+          test -f "scripts/generate_edge_tts.py"
+          test -f "shorts/$PROJECT/scene.py"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libegl1 libxkbcommon0 libxi6 libxxf86vm1 \
+            libxfixes3 libxrender1 libsm6 ffmpeg
+      - name: Cache Blender tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-cache
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download and install Blender 5.0.1
+        run: |
+          mkdir -p ~/blender-cache
+          if [ ! -f ~/blender-cache/$BLENDER_TARBALL ]; then
+            for url in "$BLENDER_URL" \
+              "https://mirrors.ocf.berkeley.edu/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://mirror.clarkson.edu/blender/release/Blender5.0/$BLENDER_TARBALL"; do
+              echo "Trying $url"
+              if curl -fL --retry 2 -o ~/blender-cache/$BLENDER_TARBALL "$url"; then break; fi
+            done
+            test -s ~/blender-cache/$BLENDER_TARBALL
+          fi
+          sudo mkdir -p "$BLENDER_DIR"
+          sudo tar -xJf ~/blender-cache/$BLENDER_TARBALL -C "$BLENDER_DIR" --strip-components=1
+          echo "$BLENDER_DIR" >> "$GITHUB_PATH"
+      - name: Verify Blender
+        run: blender --version
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy soundfile edge-tts
+      - name: Resolve project paths
+        id: paths
+        run: |
+          NAME="$(jq -r '.name' "shorts/$PROJECT/config.json")"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+      - name: Generate narration with Edge TTS
+        run: |
+          python scripts/generate_edge_tts.py \
+            --config "shorts/$PROJECT/config.json" \
+            --out-dir "build/$PROJECT/audio"
+      - name: Mix outro SFX and build beats metadata
+        run: |
+          python scripts/synthesize_voice.py \
+            --config "shorts/$PROJECT/config.json" \
+            --out-dir "build/$PROJECT/audio" \
+            --base-wav "build/$PROJECT/audio/base_voice.wav" \
+            --atempo 1.0
+      - name: Mix CTA voice into outro window
+        run: |
+          AUDIO="build/$PROJECT/audio"
+          NAME="${{ steps.paths.outputs.name }}"
+          MAIN_WAV="$AUDIO/${NAME}_voice_with_outro.wav"
+          if [ -f "$AUDIO/cta_voice.wav" ] && [ -f "$MAIN_WAV" ]; then
+            MAIN_FRAMES="$(jq -r '.main_frames' "$AUDIO/${NAME}_beats.json")"
+            DELAY_MS="$(python3 -c "print(int(round($MAIN_FRAMES / 30 * 1000)))")"
+            ffmpeg -y -v error -i "$MAIN_WAV" -i "$AUDIO/cta_voice.wav" \
+              -filter_complex "[1:a]adelay=${DELAY_MS}:all=1[cta];[0:a][cta]amix=inputs=2:duration=first:dropout_transition=0[a]" \
+              -map "[a]" -ar 48000 -ac 1 -c:a pcm_s16le "$AUDIO/voice_with_cta.wav"
+            mv "$AUDIO/voice_with_cta.wav" "$MAIN_WAV"
+          fi
+      - name: Render 5 diagnostic previews
+        run: |
+          xvfb-run --auto-servernum blender --background --python-exit-code 1 \
+            --python "shorts/$PROJECT/scene.py" -- \
+            --config "shorts/$PROJECT/config.json" \
+            --beats "build/$PROJECT/audio/edge_beats.json" \
+            --meta "build/$PROJECT/audio/${{ steps.paths.outputs.name }}_beats.json" \
+            --hook "shorts/$PROJECT/real_hook.png" \
+            --out "build/$PROJECT/frames_main" \
+            --samples 8 \
+            --preview-only
+      - name: Export pre-built scene.blend
+        run: |
+          xvfb-run --auto-servernum blender --background --python-exit-code 1 \
+            --python "shorts/$PROJECT/scene.py" -- \
+            --config "shorts/$PROJECT/config.json" \
+            --beats "build/$PROJECT/audio/edge_beats.json" \
+            --meta "build/$PROJECT/audio/${{ steps.paths.outputs.name }}_beats.json" \
+            --hook "shorts/$PROJECT/real_hook.png" \
+            --out "build/$PROJECT/frames_main" \
+            --samples "$SAMPLES" \
+            --adaptive-samples \
+            --export-blend "build/$PROJECT/scene.blend"
+          test -s "build/$PROJECT/scene.blend"
+      - name: Compute 20-way chunk matrix
+        id: chunks
+        run: |
+          python3 - <<'PY'
+          import json, math, os
+          project = os.environ["PROJECT"]
+          name = "${{ steps.paths.outputs.name }}"
+          meta = json.load(open(f"build/{project}/audio/{name}_beats.json"))
+          total = int(meta["main_frames"])
+          n = min(20, total)
+          per = math.ceil(total / n)
+          chunks, s = [], 1
+          while s <= total:
+              e = min(total, s + per - 1)
+              chunks.append({"start": s, "end": e})
+              s = e + 1
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"chunks={json.dumps(chunks)}\n")
+              fh.write(f"main_frames={total}\n")
+          PY
+      - name: Upload prep artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep-${{ env.PROJECT }}
+          path: |
+            build/${{ env.PROJECT }}/audio
+            build/${{ env.PROJECT }}/frames_main/previews
+            build/${{ env.PROJECT }}/scene.blend
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+  render-chunk:
+    name: Render frames ${{ matrix.start }}-${{ matrix.end }}
+    needs: prep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJson(needs.prep.outputs.chunks) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libegl1 libxkbcommon0 libxi6 libxxf86vm1 \
+            libxfixes3 libxrender1 libsm6 ffmpeg
+      - name: Cache Blender tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-cache
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download and install Blender 5.0.1
+        run: |
+          mkdir -p ~/blender-cache
+          if [ ! -f ~/blender-cache/$BLENDER_TARBALL ]; then
+            for url in "$BLENDER_URL" \
+              "https://mirrors.ocf.berkeley.edu/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://mirror.clarkson.edu/blender/release/Blender5.0/$BLENDER_TARBALL"; do
+              if curl -fL --retry 2 -o ~/blender-cache/$BLENDER_TARBALL "$url"; then break; fi
+            done
+            test -s ~/blender-cache/$BLENDER_TARBALL
+          fi
+          sudo mkdir -p "$BLENDER_DIR"
+          sudo tar -xJf ~/blender-cache/$BLENDER_TARBALL -C "$BLENDER_DIR" --strip-components=1
+          echo "$BLENDER_DIR" >> "$GITHUB_PATH"
+      - name: Verify Blender
+        run: blender --version
+      - name: Download prep artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-${{ env.PROJECT }}
+          path: build/${{ env.PROJECT }}
+      - name: Render my chunk (2 parallel Blender processes)
+        run: |
+          START="${{ matrix.start }}"
+          END="${{ matrix.end }}"
+          COUNT=$(( END - START + 1 ))
+          HALF=$(( COUNT / 2 ))
+          MID=$(( START + HALF - 1 ))
+          mkdir -p "build/$PROJECT/frames_main"
+          render_range() {
+            xvfb-run --auto-servernum blender -b "build/$PROJECT/scene.blend" \
+              -t 2 -o "build/$PROJECT/frames_main/frame_####" \
+              -s "$1" -e "$2" -a
+          }
+          if [ "$COUNT" -le 1 ]; then
+            render_range "$START" "$END"
+          else
+            render_range "$START" "$MID" &
+            PID1=$!
+            render_range "$((MID + 1))" "$END" &
+            PID2=$!
+            FAIL=0
+            wait "$PID1" || FAIL=1
+            wait "$PID2" || FAIL=1
+            if [ "$FAIL" -ne 0 ]; then exit 1; fi
+          fi
+      - name: Upload chunk frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-chunk-${{ matrix.start }}-${{ matrix.end }}
+          path: build/${{ env.PROJECT }}/frames_main/frame_*.png
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+  outro:
+    name: Outro ${{ matrix.start }}-${{ matrix.end }}
+    needs: prep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - { start: 1, end: 27 }
+          - { start: 28, end: 54 }
+          - { start: 55, end: 80 }
+          - { start: 81, end: 106 }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libegl1 libxkbcommon0 libxi6 libxxf86vm1 \
+            libxfixes3 libxrender1 libsm6 ffmpeg
+      - name: Cache Blender tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/blender-cache
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64
+      - name: Download and install Blender 5.0.1
+        run: |
+          mkdir -p ~/blender-cache
+          if [ ! -f ~/blender-cache/$BLENDER_TARBALL ]; then
+            for url in "$BLENDER_URL" \
+              "https://mirrors.ocf.berkeley.edu/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.0/$BLENDER_TARBALL" \
+              "https://mirror.clarkson.edu/blender/release/Blender5.0/$BLENDER_TARBALL"; do
+              if curl -fL --retry 2 -o ~/blender-cache/$BLENDER_TARBALL "$url"; then break; fi
+            done
+            test -s ~/blender-cache/$BLENDER_TARBALL
+          fi
+          sudo mkdir -p "$BLENDER_DIR"
+          sudo tar -xJf ~/blender-cache/$BLENDER_TARBALL -C "$BLENDER_DIR" --strip-components=1
+          echo "$BLENDER_DIR" >> "$GITHUB_PATH"
+      - name: Verify Blender
+        run: blender --version
+      - name: Render 3D subscribe outro
+        run: |
+          BRAND="$(jq -r '.brand.name // "PRANSHU FILMS"' "shorts/$PROJECT/config.json")"
+          TAGLINE="$(jq -r '.brand.tagline // "3D SCIENCE"' "shorts/$PROJECT/config.json")"
+          CTA="$(jq -r '.brand.cta // "SUBSCRIBE NOW"' "shorts/$PROJECT/config.json")"
+          DONE="$(jq -r '.brand.done_label // "SUBSCRIBED"' "shorts/$PROJECT/config.json")"
+          xvfb-run --auto-servernum blender --background --python-exit-code 1 \
+            --python scripts/render_subscribe_outro.py -- \
+            --out-dir "build/$PROJECT/frames_outro" \
+            --brand "$BRAND" --tagline "$TAGLINE" --cta "$CTA" \
+            --done-label "$DONE" --samples "$SAMPLES" \
+            --frame-start "${{ matrix.start }}" \
+            --frame-end "${{ matrix.end }}"
+      - name: Upload outro frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: outro-${{ env.PROJECT }}-${{ matrix.start }}-${{ matrix.end }}
+          path: build/${{ env.PROJECT }}/frames_outro/frames/frame_*.png
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+  finish:
+    name: Finish (merge, mux, 60fps)
+    needs: [render-chunk, outro]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1 libegl1 libxkbcommon0 libxi6 libxxf86vm1 \
+            libxfixes3 libxrender1 libsm6 ffmpeg
+      - name: Download prep artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-${{ env.PROJECT }}
+          path: build/${{ env.PROJECT }}
+      - name: Download all frame chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-chunk-*
+          merge-multiple: true
+          path: build/${{ env.PROJECT }}/frames_main
+      - name: Verify every frame exists
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys
+          project = os.environ["PROJECT"]
+          name = json.load(open(f"shorts/{project}/config.json"))["name"]
+          meta = json.load(open(f"build/{project}/audio/{name}_beats.json"))
+          total = int(meta["main_frames"])
+          present = {int(os.path.basename(p)[6:10]) for p in glob.glob(f"build/{project}/frames_main/frame_*.png")}
+          missing = [f for f in range(1, total + 1) if f not in present]
+          print(f"frames present: {len(present & set(range(1, total + 1)))}/{total}")
+          if missing:
+              print(f"MISSING: {missing[:20]}", file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Download outro chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: outro-${{ env.PROJECT }}-*
+          merge-multiple: true
+          path: build/${{ env.PROJECT }}/frames_outro/frames
+      - name: Mux final MP4
+        run: |
+          NAME="$(jq -r '.name' "shorts/$PROJECT/config.json")"
+          bash scripts/mux_short.sh \
+            "build/$PROJECT/frames_main" \
+            "build/$PROJECT/frames_outro/frames" \
+            "build/$PROJECT/audio/${NAME}_voice_with_outro.wav" \
+            "build/$PROJECT/${NAME}_final.mp4"
+      - name: 60fps motion interpolation (FINAL)
+        if: env.FPS_BOOST == 'true'
+        run: |
+          NAME="$(jq -r '.name' "shorts/$PROJECT/config.json")"
+          ffmpeg -y -i "build/$PROJECT/${NAME}_final.mp4" \
+            -vf "hqdn3d=1.2:1.2:5:5,minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" \
+            -c:v libx264 -preset slow -crf 16 -c:a copy \
+            "build/$PROJECT/${NAME}_final_60fps.mp4"
+      - name: Upload finished Short
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-${{ env.PROJECT }}
+          path: |
+            build/${{ env.PROJECT }}/*_final_60fps.mp4
+            build/${{ env.PROJECT }}/*_final.mp4
+            build/${{ env.PROJECT }}/frames_main/previews/*.png
+          if-no-files-found: warn
+          retention-days: 14
