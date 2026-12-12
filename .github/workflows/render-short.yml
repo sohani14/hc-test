@@ -1,5 +1,0 @@
-- name: Fetch pipeline source from upstream
-  run: |
-    git clone --depth 1 https://github.com/jackbhai/hybrid-3d-shorts-cloud.git /tmp/up
-    cd /tmp/up && rm -rf .git .github
-    cp -a /tmp/up/. "$GITHUB_WORKSPACE/"
